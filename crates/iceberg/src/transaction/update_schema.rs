@@ -145,6 +145,7 @@ impl UpdateSchemaAction {
     /// Record a column deletion by name.
     ///
     /// At commit time, the column must exist in the current schema.
+    /// It must be a struct field: a list element, map key, or map value cannot be deleted.
     pub fn delete_column(mut self, name: impl ToString) -> Self {
         self.deletes.push(name.to_string());
         self
@@ -252,6 +253,29 @@ fn resolve_parent_target<'a>(
                 format!("Cannot add column: parent '{parent}' is not a struct, map, or list"),
             )),
         })
+}
+
+/// Collect the IDs of list element, map key and map value fields. The spec only
+/// allows deleting struct fields, so these fields cannot be deleted.
+fn collect_non_struct_member_ids(field_type: &Type, ids: &mut HashSet<i32>) {
+    match field_type {
+        Type::Primitive(_) | Type::Variant(_) => {}
+        Type::Struct(s) => {
+            for f in s.fields() {
+                collect_non_struct_member_ids(&f.field_type, ids);
+            }
+        }
+        Type::List(l) => {
+            ids.insert(l.element_field.id);
+            collect_non_struct_member_ids(&l.element_field.field_type, ids);
+        }
+        Type::Map(m) => {
+            ids.insert(m.key_field.id);
+            ids.insert(m.value_field.id);
+            collect_non_struct_member_ids(&m.key_field.field_type, ids);
+            collect_non_struct_member_ids(&m.value_field.field_type, ids);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -414,6 +438,11 @@ impl StatelessAction for UpdateSchemaAction {
         let base_schema = table.metadata().current_schema();
         let mut last_column_id = table.metadata().last_column_id();
 
+        let mut non_struct_member_ids = HashSet::new();
+        for f in base_schema.as_struct().fields() {
+            collect_non_struct_member_ids(&f.field_type, &mut non_struct_member_ids);
+        }
+
         // --- 1. Validate deletes ---
         let delete_ids = self
             .deletes
@@ -428,6 +457,14 @@ impl StatelessAction for UpdateSchemaAction {
                         )
                     })
                     .and_then(|field| {
+                        if non_struct_member_ids.contains(&field.id) {
+                            return Err(Error::new(
+                                ErrorKind::PreconditionFailed,
+                                format!(
+                                    "Cannot delete a list element, map key, or map value: {name}"
+                                ),
+                            ));
+                        }
                         match base_schema
                             .identifier_field_ids()
                             .find(|id| *id == field.id)
@@ -883,6 +920,44 @@ mod tests {
             "error should mention the missing column, got: {}",
             err.message()
         );
+    }
+
+    #[tokio::test]
+    async fn test_delete_list_element_or_map_key_or_value_fails() {
+        let table = make_v2_table_with_nested();
+
+        for name in ["tags.element", "props.key", "props.value"] {
+            let action = Transaction::new(&table).update_schema().delete_column(name);
+
+            let err = match commit_with_fresh_state(action, &table).await {
+                Err(e) => e,
+                Ok(_) => panic!("should reject deleting {name}"),
+            };
+            assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+            assert!(
+                err.message().contains(name),
+                "error should mention {name}, got: {}",
+                err.message()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_delete_struct_field_inside_list_element() {
+        let table = make_v2_table_with_nested();
+        let action = Transaction::new(&table)
+            .update_schema()
+            .delete_column("tags.element.key");
+
+        let mut action_commit = commit_with_fresh_state(action, &table).await.unwrap();
+        let updates = action_commit.take_updates();
+        let new_schema = match &updates[0] {
+            TableUpdate::AddSchema { schema } => schema,
+            other => panic!("expected AddSchema, got {other:?}"),
+        };
+
+        assert!(new_schema.field_by_name("tags.element.key").is_none());
+        assert!(new_schema.field_by_name("tags.element.value").is_some());
     }
 
     #[tokio::test]
